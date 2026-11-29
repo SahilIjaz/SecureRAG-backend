@@ -229,11 +229,16 @@ async def _billing_info(user: User, db: AsyncSession) -> FEBillingInfo:
         trial_ends_on = helpers.format_date(subscription.expires_at)
 
     # Prepaid wallet + signup trial — separate concept from the plan
-    # subscription above. See app/services/wallet_service.py.
+    # subscription above. See app/services/wallet_service.py. Once a real
+    # paid plan is active, the signup trial banner is moot even if
+    # trial_ended_at was never flipped (that field only flips lazily, on
+    # actual usage past the limit) — showing "Free trial: N days left"
+    # next to an Active paid plan reads as a contradictory, broken state.
     tenant = await helpers.get_tenant(user, db)
     trial_messages_remaining = None
     trial_days_remaining = None
-    if tenant.trial_ended_at is None:
+    has_active_paid_plan = subscription is not None and subscription.status == SubscriptionStatus.active
+    if tenant.trial_ended_at is None and not has_active_paid_plan:
         trial_messages_remaining = max(0, settings.TRIAL_MESSAGE_LIMIT - (tenant.trial_messages_used or 0))
         days_elapsed = (helpers._utcnow() - helpers._as_aware(tenant.created_at)).days
         trial_days_remaining = max(0, settings.TRIAL_DURATION_DAYS - days_elapsed)
