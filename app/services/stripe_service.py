@@ -493,6 +493,18 @@ async def sync_subscription_from_stripe(stripe_sub: dict, db: AsyncSession) -> N
     if stripe_sub["status"] in ("trialing", "active") and subscription.trial_used_at is None:
         subscription.trial_used_at = datetime.now(timezone.utc)
 
+    # A genuinely active paid plan supersedes the separate signup trial
+    # (Tenant.trial_messages_used/trial_ended_at) — without this, a tenant
+    # who subscribes before exhausting that trial keeps getting free
+    # messages billed as trial usage (wallet_service.py) and the dashboard
+    # still offers to start a trial (model_options.py), despite already
+    # paying. trial_ended_at otherwise only flips lazily, on actual usage
+    # past the limit.
+    if new_status == SubscriptionStatus.active:
+        tenant = await db.get(Tenant, subscription.tenant_id)
+        if tenant is not None and tenant.trial_ended_at is None:
+            tenant.trial_ended_at = datetime.now(timezone.utc)
+
     # As of Stripe API version 2026-07-29 (and some earlier ones), Subscription
     # no longer carries current_period_end at the top level — it moved to the
     # line item. Fall back there; top-level kept for older API versions.
