@@ -619,7 +619,18 @@ _BROWSER_DEAD_MARKERS = (
 def _new_crawler():
     from crawl4ai import AsyncWebCrawler, BrowserConfig
 
-    crawler = AsyncWebCrawler(config=BrowserConfig(headless=True, verbose=False))
+    # BrowserConfig.__init__ *ignores* the chrome_channel kwarg whenever
+    # browser_type == "chromium" (its own default) — it hardcodes
+    # self.chrome_channel = "chrome" in that branch regardless of what's
+    # passed in. Real Google Chrome is never installed in this image, only
+    # Playwright's own bundled Chromium (`playwright install chromium`), so
+    # the only way to actually get a falsy channel is to set the attribute
+    # directly after construction — async_crawler_strategy.py reads it at
+    # launch time (`if self.config.chrome_channel: ...`), not just at init,
+    # so this override does take effect.
+    config = BrowserConfig(headless=True, verbose=False)
+    config.chrome_channel = ""
+    crawler = AsyncWebCrawler(config=config)
     _install_ssrf_guard(crawler.crawler_strategy)
     return crawler
 
