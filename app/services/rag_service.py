@@ -653,11 +653,24 @@ async def _prepare_generation(
             chunks, conflicts = _promote_conflicting_chunks(pool, len(chunks), conflicts)
             authority = await _load_authority(tenant_id, conflicts)
             resolutions = [conflict_resolution.resolve_conflict(c, authority) for c in conflicts]
+            # Confidence reflects how well the TOPIC is covered, so it's
+            # computed on the promoted (pre-drop) evidence — a query that
+            # matches two documents on the same topic is well-covered even
+            # though one of them turns out to be superseded. Dropping below
+            # is purely a "don't cite the outdated one" concern for what the
+            # model actually sees; without this split, a resolved conflict
+            # could shrink the evidence pool enough to make a well-answered
+            # question look unconfident and get refused outright.
+            confidence_chunks = chunks
             chunks = _drop_superseded_chunks(chunks, conflicts, resolutions)
             logger.info(
                 "rag conflicts tenant=%s detected=%d resolved=%d",
                 tenant_id, len(conflicts), sum(1 for r in resolutions if r["status"] == "resolved"),
             )
+        else:
+            confidence_chunks = chunks
+    else:
+        confidence_chunks = chunks
 
     # Label each chunk with its source document so the model can cite it. A
     # configured menu (e.g. a restaurant's items) is prepended as always-present
@@ -677,10 +690,10 @@ async def _prepare_generation(
     # resolutions) ride along in `metrics` for callers, logs and evaluation;
     # the prompt gets them as a STYLE-RULES instruction, and answer_question
     # additionally enforces disclosure of unresolved ones in code.
-    metrics = confidence_service.compute_retrieval_metrics(chunks)
+    metrics = confidence_service.compute_retrieval_metrics(confidence_chunks)
     # Pre-generation confidence (sigmoid over rerank/gap/coverage) — what the
     # gate in answer_question()/answer_question_stream() decides on.
-    metrics.update(confidence_service.compute_pregen_confidence(chunks))
+    metrics.update(confidence_service.compute_pregen_confidence(confidence_chunks))
     # chunkA/chunkB indexed the pre-drop list — meaningless to callers.
     metrics["conflicts"] = [
         {**{k: v for k, v in c.items() if k not in ("chunkA", "chunkB")}, "resolution": r}
@@ -841,7 +854,12 @@ async def answer_question(
         if decision in ("handoff", "refuse"):
             logger.info("rag tenant=%s pre-gen gate → %s (confidence=%s)", tenant_id, decision, effective)
             return {
-                **base, "answer": fallback, "sources": [],
+                # No conflict disclosed alongside "I'm not sure" / a handoff —
+                # the gate decided the evidence wasn't confident enough to
+                # answer from, so presenting a resolved conflict about the
+                # very topic it just claimed not to know is a contradiction,
+                # not useful context.
+                **base, "answer": fallback, "sources": [], "conflicts": [], "conflict": False,
                 "handoff": decision == "handoff", "refused": decision == "refuse",
                 "trace": _build_trace(query, fallback, decision, chunks, metrics, None, effective, doc_names, t_start),
             }
@@ -851,7 +869,7 @@ async def answer_question(
             )
             if question:
                 return {
-                    **base, "answer": question, "sources": [],
+                    **base, "answer": question, "sources": [], "conflicts": [], "conflict": False,
                     "handoff": False, "clarify": True,
                     "trace": _build_trace(query, question, "clarify", chunks, metrics, None, effective, doc_names, t_start),
                 }
@@ -1146,10 +1164,12 @@ async def answer_question_stream(
         logger.info("rag tenant=%s pre-gen gate → %s (confidence=%s, stream)", tenant_id, decision, confidence)
         yield {"type": "token", "text": fallback}
         yield {
-            "type": "final", "answer": fallback, "sources": [],
+            # Same as the non-streaming path: no conflict disclosure
+            # alongside "I'm not sure" — contradictory, not useful.
+            "type": "final", "answer": fallback, "sources": [], "conflicts": [], "conflict": False,
             "model": None, "confidence": confidence,
             "handoff": decision == "handoff", "refused": decision == "refuse",
-            "usage": None, "retrieval": metrics, **conflict_info,
+            "usage": None, "retrieval": metrics,
             "trace": _trace(fallback, decision, None, confidence),
         }
         return
@@ -1159,9 +1179,9 @@ async def answer_question_stream(
         if question:
             yield {"type": "token", "text": question}
             yield {
-                "type": "final", "answer": question, "sources": [],
+                "type": "final", "answer": question, "sources": [], "conflicts": [], "conflict": False,
                 "model": None, "confidence": confidence,
-                "handoff": False, "clarify": True, "usage": None, "retrieval": metrics, **conflict_info,
+                "handoff": False, "clarify": True, "usage": None, "retrieval": metrics,
                 "trace": _trace(question, "clarify", None, confidence),
             }
             return
