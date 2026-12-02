@@ -33,7 +33,8 @@ never a cross-tenant data leak.
 from __future__ import annotations
 
 import math
-from typing import List
+import re
+from typing import Iterable, List
 
 # A chunk whose best available score clears this is counted as "strong
 # support" for coverage purposes. Calibrated to the cross-encoder reranker's
@@ -96,21 +97,38 @@ def _sigmoid(x: float) -> float:
     return e / (1.0 + e)
 
 
+def _logit(p: float) -> float:
+    p = min(1.0 - 1e-6, max(1e-6, p))
+    return math.log(p / (1.0 - p))
+
+
 def compute_pregen_confidence(chunks: List[dict]) -> dict:
-    """Pre-generation confidence from retrieval evidence alone (no model call):
+    """Pre-generation EVIDENCE score from retrieval alone (no model call).
 
-        S = sigmoid(b0 + b1·top_rerank + b2·(top1 - top2) + b3·coverage)
+    With a rerank score available:
 
-    top_rerank — best chunk's cross-encoder score; gap — how far the best chunk
-    stands above the runner-up; coverage — share of chunks clearing the support
-    floor. b0..b3 come from settings (RAG_CONF_B0..B3), fitted offline.
+        confidence = 100 · sigmoid(SLOPE · (logit(top_rerank) − logit(MIDPOINT)))
+
+    It is a loose "is there ANY relevant evidence?" floor, not a correctness
+    judgement. The cross-encoder's output is near-binary (relevant ≈ 0.9,
+    irrelevant ≈ 0.000) but scores short, conversational or misspelled
+    questions at 0.1-0.5 even when the right chunk ranks first, so the old
+    sigmoid over (top, gap, coverage) — which needed top_rerank ≳ 0.76 —
+    refused most of those. Working in logit space keeps the 0.1-0.5 band
+    clearly separated from the ~0.000-0.01 band of genuinely unrelated text.
+    Whether the evidence actually ANSWERS the question is decided downstream
+    by the grounded prompt ([NO_ANSWER]) and the grounding check.
+
+    Without any rerank score (reranker disabled / failed) the raw scores are
+    on incomparable scales (cosine compressed to ~0.7-0.9 by the e5 model,
+    ts_rank tiny), so the gate is neutral: RAG_NO_RERANK_CONFIDENCE.
+
+    `gap` and `coverage` are still reported (traces / evaluation) but no
+    longer feed the score: with one-sentence chunks coverage is ~0 even for a
+    perfect hit, and a small gap just means two chunks agree on the topic.
 
     Returns 0-100 `pregenConfidence` so the per-tenant `confidenceThreshold`
-    and RAG_CLARIFY_BAND keep their meaning. When no chunk carries a
-    rerank_score (reranker disabled, timed out, or failed → RRF order), the
-    scale the coefficients were fitted on isn't available, so
-    `rerankAvailable` is False and `pregenConfidence` falls back to the legacy
-    weighted formula rather than feeding a wrong-scale number to the sigmoid.
+    and RAG_CLARIFY_BAND keep their meaning.
     """
     from app.config import settings
 
@@ -125,12 +143,13 @@ def compute_pregen_confidence(chunks: List[dict]) -> dict:
     gap = scores[0] - scores[1] if len(scores) > 1 else 0.0
     coverage = base["coverage"]
 
-    if settings.RAG_PREGEN_CONF_ENABLED and rerank_available:
-        z = (settings.RAG_CONF_B0 + settings.RAG_CONF_B1 * top_rerank
-             + settings.RAG_CONF_B2 * gap + settings.RAG_CONF_B3 * coverage)
+    if rerank_available and settings.RAG_PREGEN_CONF_ENABLED:
+        z = settings.RAG_EVIDENCE_SLOPE * (_logit(top_rerank) - _logit(settings.RAG_EVIDENCE_MIDPOINT))
         value = round(100 * _sigmoid(z))
+    elif rerank_available:
+        value = base["retrievalConfidence"]  # legacy blend, only behind the explicit kill-switch
     else:
-        value = base["retrievalConfidence"]
+        value = settings.RAG_NO_RERANK_CONFIDENCE
 
     return {
         "pregenConfidence": int(value),
@@ -139,6 +158,57 @@ def compute_pregen_confidence(chunks: List[dict]) -> dict:
         "coverage": round(coverage, 4),
         "rerankAvailable": rerank_available,
     }
+
+
+# ── Grounding guard (deterministic, no model call) ───────────────────────────
+#
+# The prompt tells the model to answer only from the context; this is the
+# code-level backstop. Any number, email address or URL the answer asserts must
+# literally occur in the retrieved context (or in the user's own question, or in
+# a cited document name). Numbers, prices, dates and contact details are the
+# facts a small model most often invents, and the ones that hurt most.
+
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_URL_RE = re.compile(r"https?://[^\s)>\]]+|www\.[^\s)>\]]+", re.I)
+_NUM_RE = re.compile(r"\d+(?:[.,]\d+)*")
+_LIST_MARKER_RE = re.compile(r"(?m)^\s*\d+[.)]\s+")  # "1. step" numbering is not a claim
+
+
+def _numbers(text: str) -> set:
+    """Digit groups with thousands separators normalised: '5,000' → '5000',
+    '$49.50' → '49.50'. A range like '3-5' yields {'3','5'}."""
+    out = set()
+    for m in _NUM_RE.findall(text):
+        out.add(m.replace(",", "").rstrip("."))
+    return out
+
+
+def ungrounded_facts(answer: str, sources: Iterable[str], extra_allowed: Iterable[str] = ()) -> List[str]:
+    """Facts (numbers / emails / URLs) present in `answer` but absent from every
+    string in `sources` and `extra_allowed`. Empty list == grounded."""
+    allowed_text = "\n".join([*sources, *extra_allowed]).lower()
+    allowed_nums = _numbers(allowed_text)
+    body = _LIST_MARKER_RE.sub("", answer)
+    bad: List[str] = []
+    for email in _EMAIL_RE.findall(body):
+        if email.lower() not in allowed_text:
+            bad.append(email)
+    for url in _URL_RE.findall(body):
+        if url.lower().rstrip(".,;") not in allowed_text:
+            bad.append(url)
+    # Strip emails/URLs before scanning numbers so "billing2@x.com" digits aren't double-counted.
+    scrub = _URL_RE.sub(" ", _EMAIL_RE.sub(" ", body))
+    for n in sorted(_numbers(scrub)):
+        if n not in allowed_nums:
+            bad.append(n)
+    return bad
+
+
+def is_no_answer(text: str, marker: str = "[NO_ANSWER]") -> bool:
+    """True when the model abstained with the marker (tolerates case, missing
+    brackets and stray whitespace/punctuation around it)."""
+    core = marker.strip("[]")
+    return bool(re.search(r"\[?\s*" + re.escape(core) + r"\s*\]?", text or "", re.I))
 
 
 # Conflict detection and prompt rendering moved to

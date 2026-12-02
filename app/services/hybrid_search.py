@@ -204,8 +204,11 @@ async def hybrid_search(
     else:
         fused = _reciprocal_rank_fusion(rankings, per_source_k)
 
-    if settings.RAG_RERANK_ENABLED and len(fused) > k:
-        return await _rerank(query, fused, want)
+    # Rerank any pool the reranker can actually order (>= RAG_RERANK_MIN_POOL).
+    # This used to require len(fused) > k, so a small knowledge base (pool <= k)
+    # skipped reranking and was scored by the raw-score fallback.
+    if settings.RAG_RERANK_ENABLED and len(fused) >= settings.RAG_RERANK_MIN_POOL:
+        return await _rerank(query, fused, min(want, len(fused)))
     return fused[:want]
 
 

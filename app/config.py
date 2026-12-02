@@ -298,11 +298,13 @@ class Settings(BaseSettings):
 
     RAG_CHUNK_SIZE: int = 500
     RAG_CHUNK_OVERLAP: int = 50
-    # Chunks fed into the answer prompt. Lowered from 5 to 3: fewer input
-    # tokens means a faster first token and a shorter generation, with little
-    # answer-quality loss for typical questions (the top 3 chunks carry most
-    # of the signal). Raise it back if answers start missing context.
-    RAG_SEARCH_TOP_K: int = 3
+    # Chunks fed into the answer prompt. Was 3. Knowledge bases built from
+    # short documents / FAQ-style text chunk into ONE-SENTENCE passages, and the
+    # reranker scores such fragments poorly (a chunk that directly answers
+    # "who do I contact for a refund?" was ranked 3rd at 0.003), so 3 chunks
+    # (~300 chars of context) routinely missed the answering sentence. 4 keeps
+    # the prompt small but gives the answer one more chance to be present.
+    RAG_SEARCH_TOP_K: int = 4
     # A widget conversation that has been idle longer than this auto-splits: the
     # next message starts a fresh conversation instead of appending to the old
     # one. Prevents unrelated chats (and, on a shared device, different people)
@@ -333,7 +335,12 @@ class Settings(BaseSettings):
     # [confidenceThreshold, confidenceThreshold + RAG_CLARIFY_BAND) — sure
     # enough not to refuse, not sure enough to answer — the bot asks ONE
     # short clarifying question instead of answering or escalating.
-    RAG_CLARIFY_ENABLED: bool = True
+    # Default OFF: a free-form clarifying question invented options the knowledge
+    # base never mentions ("live chat, email, or phone?", "which plan?"). A
+    # borderline match now goes to the grounded generator, which either answers
+    # from the context or abstains ([NO_ANSWER]). If re-enabled, the clarify
+    # question is constrained to the retrieved context (see _generate_clarify_question).
+    RAG_CLARIFY_ENABLED: bool = False
     RAG_CLARIFY_BAND: int = 15
     # Pre-generation confidence (app/services/confidence.py:compute_pregen_confidence):
     #   S = sigmoid(B0 + B1·top_rerank + B2·(top1 - top2) + B3·coverage)
@@ -351,10 +358,46 @@ class Settings(BaseSettings):
     # (-4, 6, 1.5, 1.5) put EVERYTHING in the clarify band (65-69). Coverage is
     # weighted 0 because with <= 3 retrieved chunks it carries no signal. These
     # are NOT fitted — replace with scripts/fit_confidence.py output.
+    # DEPRECATED: B0..B3 are no longer used by compute_pregen_confidence (see
+    # "Evidence gate v2" below). Kept only because scripts/fit_confidence.py
+    # still reads them.
     RAG_CONF_B0: float = -19.0
     RAG_CONF_B1: float = 25.0
     RAG_CONF_B2: float = 10.0
     RAG_CONF_B3: float = 0.0
+    # ── Evidence gate v2 (replaces the hand-set sigmoid above) ───────────────
+    # The cross-encoder's score is near-binary (relevant ≈ 0.9, irrelevant ≈
+    # 0.000) and scores conversational / typo'd / short questions at 0.1-0.5
+    # even when the right chunk is ranked first. A hard cliff at ~0.76 therefore
+    # refused good answers. The gate is now a LOOSE floor on the logit of the
+    # top rerank score: confidence = 100·sigmoid(SLOPE·(logit(top) − logit(MIDPOINT))).
+    # MIDPOINT is the rerank score that maps to confidence 50 ("some evidence");
+    # it is deliberately low. The grounded prompt + [NO_ANSWER] marker + the
+    # code-level grounding check below are what actually prevent wrong answers.
+    RAG_EVIDENCE_MIDPOINT: float = 0.02
+    RAG_EVIDENCE_SLOPE: float = 1.2
+    # When no rerank score exists (reranker failed / timed out) the raw cosine
+    # (multilingual-e5 compresses it into ~0.69-0.87) and ts_rank are NOT usable
+    # as absolute evidence, so the gate stays neutral and lets the grounded
+    # generator decide. Must be >= threshold + clarify band to pass the gate.
+    RAG_NO_RERANK_CONFIDENCE: int = 70
+    # Rerank any candidate pool of at least this many chunks. It used to run only
+    # when the pool was LARGER than top_k, so small knowledge bases skipped the
+    # reranker and fell onto a formula that could never clear the threshold.
+    RAG_RERANK_MIN_POOL: int = 2
+    # Grounded generation: the model must answer ONLY from the retrieved context
+    # and reply with RAG_NO_ANSWER_MARKER when the context does not contain the
+    # answer; the marker becomes the tenant's fallback message.
+    RAG_STRICT_GROUNDING: bool = True
+    RAG_NO_ANSWER_MARKER: str = "[NO_ANSWER]"
+    # Deterministic post-check: every number / email / URL in the answer must
+    # appear in the retrieved context (or the user's own question / a cited
+    # document name), otherwise the answer is replaced by the fallback.
+    RAG_GROUNDING_CHECK: bool = True
+    # NOTE: because the guard needs the whole answer, streaming replies are held
+    # until generation finishes and are then sent as a single token event
+    # (see answer_question_stream). This is intentional and not configurable:
+    # streaming an answer the guard would later reject cannot be undone.
     # A short message (<= this many words) in a chat that already has history
     # is a follow-up ("yes", "tell me more") — retrieval on it alone is weak
     # by nature, so the pre-gate never refuses it.
@@ -381,6 +424,12 @@ class Settings(BaseSettings):
     # next to each other and only one fits in top-k; scanning a short tail
     # lets the resolver swap in the current one. Same single rerank call.
     RAG_CONFLICT_SCAN_POOL: int = 8
+    # A conflict is only worth reporting when one side is a chunk that actually
+    # matched the question. Chunks whose rerank score is below this floor still
+    # fill the context window (top_k) but do not count as "in context" for
+    # conflict scoping — otherwise an unrelated pair (trial length 3 vs 7 days)
+    # was disclosed under every answer once a stray chunk landed in the top-k.
+    RAG_CONFLICT_RELEVANCE_FLOOR: float = 0.01
     # What to do when a cross-document conflict relevant to the question
     # cannot be resolved from admin-verified metadata
     # (app/services/conflict_resolution.py):

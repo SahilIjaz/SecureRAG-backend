@@ -185,6 +185,21 @@ def _build_behavior_prompt(
     if conflict_note:
         rules.append(conflict_note)
 
+    if settings.RAG_STRICT_GROUNDING:
+        marker = settings.RAG_NO_ANSWER_MARKER
+        rules.append(
+            "STRICT GROUNDING (overrides every rule above): use ONLY facts that are explicitly "
+            "stated in the CONTEXT. Never use outside knowledge, never guess, and never invent "
+            "names, numbers, prices, dates, contact channels, features or policies. If the CONTEXT "
+            f"does not explicitly contain the answer, reply with exactly {marker} and nothing else — "
+            "related-sounding context that does not actually answer the question is NOT an answer. "
+            "(A purely conversational greeting or thanks is the only exception.) "
+            "If two sources state different values for the same thing, say so and give each value "
+            "with its source instead of picking one silently. Copy numbers, prices and contact "
+            "details exactly as written in the CONTEXT, and do not offer options, channels or "
+            "services the CONTEXT does not mention."
+        )
+
     handoff = bool(behavior.get("handoffToHuman"))
     # Confidence is computed from retrieval evidence BEFORE generation
     # (confidence.compute_pregen_confidence + _pregen_gate), so the model is
@@ -316,15 +331,27 @@ def _gate_decision(confidence: int | None, threshold: int, handoff_enabled: bool
         return "clarify"
     return "answer"
 
-async def _generate_clarify_question(query: str, bot_name: str = "Support Assistant") -> str | None:
+async def _generate_clarify_question(
+    query: str, bot_name: str = "Support Assistant", context_snippets: list[str] | None = None,
+) -> str | None:
     """One short clarifying question for a borderline-confidence message,
     via the cheap classification model. Best-effort: None on any failure,
-    and callers then just ship the normal answer instead."""
+    and callers then just ship the normal answer instead.
+
+    Grounded: the question may only mention things that appear in
+    `context_snippets` (the retrieved chunks). Without that constraint the
+    model invented options the knowledge base never mentions ("live chat,
+    email, or phone?", "which plan?")."""
+    snippets = "\n".join(f"- {t[:200]}" for t in (context_snippets or [])[:4])
     prompt = (
         f"A customer asked a support chatbot named {bot_name!r}: \"{query[:500]}\"\n"
         "The bot is only partially sure what they mean. Write exactly ONE short, "
         "friendly clarifying question (max 25 words) that would let the bot answer "
-        "precisely. Reply with the question only — no preamble, no quotes."
+        "precisely. It may only mention topics, plans, products or channels that appear "
+        "in the KNOWLEDGE SNIPPETS below; never introduce an option that is not there. "
+        "If you cannot write such a question, reply with exactly NONE. "
+        "Reply with the question only — no preamble, no quotes.\n"
+        f"KNOWLEDGE SNIPPETS:\n{snippets or '(none)'}"
     )
     try:
         result = await llm_router.classify(
@@ -332,7 +359,9 @@ async def _generate_clarify_question(query: str, bot_name: str = "Support Assist
             max_tokens=60,
         )
         question = (result.text or "").strip().strip('"').strip()
-        return question or None
+        if not question or question.upper().startswith("NONE"):
+            return None
+        return question
     except Exception as e:
         logger.warning("Clarify-question generation failed: %s", e)
         return None
@@ -361,6 +390,36 @@ def _build_citation_sources(chunks: list[dict], doc_names: dict | None) -> list[
         })
     return out
 
+def _check_generated_answer(
+    answer: str, chunks: list[dict], query: str, doc_names: dict | None, config: dict | None,
+) -> str | None:
+    """Post-generation guard. None → the answer may ship; otherwise a trace
+    decision label explaining why it must be replaced by the fallback:
+
+      'no_answer'  — the model abstained with RAG_NO_ANSWER_MARKER (the context
+                     did not contain the answer)
+      'ungrounded' — the answer asserts a number / email / URL that appears
+                     nowhere in the retrieved context, the user's own question
+                     or a cited document name (a likely invention)
+
+    Pure string checks — no model call — so it also protects the streaming path
+    and does not depend on the model obeying the prompt."""
+    from app.services import confidence as confidence_service
+
+    if settings.RAG_STRICT_GROUNDING and confidence_service.is_no_answer(answer, settings.RAG_NO_ANSWER_MARKER):
+        return "no_answer"
+    if settings.RAG_GROUNDING_CHECK:
+        sources = [c.get("text", "") for c in chunks]
+        menu = _format_menu(config)
+        if menu:
+            sources.append(menu)
+        extra = [query, *((doc_names or {}).values())]
+        bad = confidence_service.ungrounded_facts(answer, sources, extra)
+        if bad:
+            logger.warning("rag grounding check rejected answer: ungrounded facts %s", bad[:5])
+            return "ungrounded"
+    return None
+
 # ── Contradiction handling helpers ───────────────────────────────────────────
 
 async def _load_authority(tenant_id: str, conflicts: list[dict]) -> dict:
@@ -377,6 +436,16 @@ async def _load_authority(tenant_id: str, conflicts: list[dict]) -> dict:
     except Exception:
         logger.exception("authority lookup failed for tenant %s — conflicts left unresolved", tenant_id)
         return {}
+
+def _relevant_context_size(chunks: list[dict]) -> int:
+    """How many of the (rerank-ordered) context chunks genuinely matched the
+    question, for scoping conflict detection. Without rerank scores every chunk
+    counts (nothing to judge relevance by); otherwise the leading chunks at or
+    above RAG_CONFLICT_RELEVANCE_FLOOR, and always at least the top one."""
+    if not any(c.get("rerank_score") is not None for c in chunks):
+        return len(chunks)
+    relevant = sum(1 for c in chunks if (c.get("rerank_score") or 0.0) >= settings.RAG_CONFLICT_RELEVANCE_FLOOR)
+    return max(1, relevant)
 
 def _promote_conflicting_chunks(pool: list[dict], top_k: int, conflicts: list[dict]) -> tuple[list[dict], list[dict]]:
     """Context = the top-k chunks plus every pool chunk that is one side of a
@@ -645,7 +714,7 @@ async def _prepare_generation(
         # can't stall every concurrent chat. context_size keeps tail-vs-tail
         # pairs from consuming the report cap or the verification budget.
         conflicts = await asyncio.to_thread(
-            conflict_detection.detect_conflicts, pool, None, len(chunks),
+            conflict_detection.detect_conflicts, pool, None, _relevant_context_size(chunks),
         )
         if conflicts:
             conflicts = await conflict_detection.verify_semantic_conflicts(conflicts)
@@ -865,7 +934,8 @@ async def answer_question(
             }
         if decision == "clarify":
             question = await _generate_clarify_question(
-                query, (config or {}).get("identity", {}).get("name", "Support Assistant")
+                query, (config or {}).get("identity", {}).get("name", "Support Assistant"),
+                [c.get("text", "") for c in chunks],
             )
             if question:
                 return {
@@ -912,6 +982,23 @@ async def answer_question(
             confidence,
         )
         base = {**base, "model": result.usage.model, "usage": result.usage}
+
+        # Grounding guard — runs on the model's own text, before any
+        # code-appended disclosure. A [NO_ANSWER] abstention or an answer
+        # asserting facts absent from the context becomes the tenant's
+        # fallback, shaped like the no-context result so callers record it as
+        # a knowledge gap (sources=[], not a low-confidence handoff).
+        verdict = (
+            _check_generated_answer(answer, chunks, query, doc_names, config)
+            if answer.strip() and answer != fallback else None
+        )
+        if verdict:
+            logger.info("rag tenant=%s grounding guard → %s", tenant_id, verdict)
+            return {
+                **base, "answer": fallback, "sources": [], "confidence": 0,
+                "conflicts": [], "conflict": False, "handoff": False,
+                "trace": _build_trace(query, fallback, verdict, chunks, metrics, result.usage, 0, doc_names, t_start),
+            }
 
         # Disclose mode: the prompt asked the model to present both sides of
         # an unresolved conflict; verify it did and append a deterministic
@@ -1175,7 +1262,7 @@ async def answer_question_stream(
         return
     if decision == "clarify":
         clarify_name = (config or {}).get("identity", {}).get("name", "Support Assistant")
-        question = await _generate_clarify_question(query, clarify_name)
+        question = await _generate_clarify_question(query, clarify_name, [c.get("text", "") for c in chunks])
         if question:
             yield {"type": "token", "text": question}
             yield {
@@ -1214,6 +1301,7 @@ async def answer_question_stream(
 
     full: list[str] = []
     usage = None
+    guard_active = settings.RAG_STRICT_GROUNDING or settings.RAG_GROUNDING_CHECK
     try:
         async for chunk in _prepend(first_chunk, iterator):
             if chunk.usage is not None:
@@ -1221,7 +1309,10 @@ async def answer_question_stream(
             text = chunk.text or ""
             if text:
                 full.append(text)
-                yield {"type": "token", "text": text}
+                # Held back (not yielded) while the grounding guard is active:
+                # the whole answer is checked first, then sent in one event.
+                if not guard_active:
+                    yield {"type": "token", "text": text}
     except Exception as e:
         logger.exception("Streaming generation failed for tenant %s", tenant_id)
         yield {"type": "error", "message": str(e)}
@@ -1261,6 +1352,23 @@ async def answer_question_stream(
             "trace": _trace(fallback, "empty", usage, 0),
         }
         return
+
+    # Grounding guard (same as answer_question): a [NO_ANSWER] abstention or an
+    # answer asserting facts absent from the context becomes the fallback,
+    # shaped like the no-context result (knowledge gap, not a handoff).
+    verdict = _check_generated_answer(answer, chunks, query, doc_names, config) if guard_active else None
+    if verdict:
+        logger.info("rag tenant=%s grounding guard → %s (stream)", tenant_id, verdict)
+        yield {"type": "token", "text": fallback}
+        yield {
+            "type": "final", "answer": fallback, "sources": [], "conflicts": [], "conflict": False,
+            "model": usage.model if usage else None, "confidence": 0, "handoff": False,
+            "usage": usage, "retrieval": metrics,
+            "trace": _trace(fallback, verdict, usage, 0),
+        }
+        return
+    if guard_active:
+        yield {"type": "token", "text": answer}
 
     # Same code-level disclosure guarantee as answer_question(): anything the
     # model left out is streamed as one extra token before the final event.
